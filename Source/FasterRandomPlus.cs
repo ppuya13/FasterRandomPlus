@@ -21,6 +21,7 @@ namespace FasterRandomPlus
         private static readonly ConditionalWeakTable<PawnFilter, StrongBox<bool>> frpSelections =
             new ConditionalWeakTable<PawnFilter, StrongBox<bool>>();
         public static readonly bool hasHAR;
+        public static readonly bool harInstalled; // HAR 설치 여부. hasHAR은 HAR의 리롤 무작위화 옵션 값
         
         internal static bool runVanillaRerollOnce = false;
         static int lastRerollFrame = -1;
@@ -28,6 +29,7 @@ namespace FasterRandomPlus
         internal static bool isRerolling = false;
         internal static PawnGenerationRequest savedRequest;
         internal static bool restoreUIRequest = false;
+        internal static PawnGenerationRequest? generatedRequest;
 
         static FasterRandomPlus()
         {
@@ -37,6 +39,7 @@ namespace FasterRandomPlus
             var modType = Type.GetType("AlienRace.AlienRaceMod, AlienRace");
             if (modType != null)
             {
+                harInstalled = true;
                 var settings = modType.GetField("settings", BindingFlags.Public | BindingFlags.Static)
                     ?.GetValue(null);
                 if (settings != null)
@@ -68,10 +71,18 @@ namespace FasterRandomPlus
             var draPrefix = AccessTools.Method(typeof(FasterRandomPlus), nameof(drawRerollAlgorithm_Prefix));
             harmony.Patch(draOrigin, new HarmonyMethod(draPrefix));
             
+            var dhcOrigin = AccessTools.Method(typeof(PanelOthers), "drawHealthCondition");
+            var dhcPrefix = AccessTools.Method(typeof(FasterRandomPlus), nameof(drawHealthCondition_Prefix));
+            harmony.Patch(dhcOrigin, new HarmonyMethod(dhcPrefix));
+            
             var gpRelOrigin = AccessTools.Method(typeof(PawnGenerator), "GeneratePawnRelations", new[] { typeof(Pawn), typeof(PawnGenerationRequest).MakeByRefType() });
             var rpRelPrefix = AccessTools.Method(typeof(FasterRandomPlus), nameof(SkipGeneratePawnRelations));
-            harmony.Patch( gpRelOrigin, new HarmonyMethod(rpRelPrefix) );
+            harmony.Patch(gpRelOrigin, new HarmonyMethod(rpRelPrefix) { priority = Priority.First });
             
+            var killOrigin = AccessTools.Method(typeof(Pawn), nameof(Pawn.Kill));
+            var killPrefix = AccessTools.Method(typeof(FasterRandomPlus), nameof(KillPrefix));
+            harmony.Patch(killOrigin, new HarmonyMethod(killPrefix) { priority = Priority.First });
+
             var rerollOrigin = AccessTools.Method(typeof(RandomSettings), "Reroll");
             var rerollPrefix = AccessTools.Method(typeof(FasterRandomPlus), nameof(RerollPrefix));
             harmony.Patch(rerollOrigin, new HarmonyMethod(rerollPrefix));
@@ -86,7 +97,7 @@ namespace FasterRandomPlus
 
             var dpOrigin = AccessTools.Method(typeof(StartingPawnUtility), nameof(StartingPawnUtility.DrawPortraitArea));
             var dpPostfix = AccessTools.Method(typeof(FasterRandomPlus), nameof(DrawPortraitArea_Postfix));
-            harmony.Patch(dpOrigin, postfix: new HarmonyMethod(dpPostfix));
+            harmony.Patch(dpOrigin, postfix: new HarmonyMethod(dpPostfix), finalizer: new HarmonyMethod(typeof(FasterRandomPlus), nameof(DrawPortraitArea_Finalizer)));
             
             var dwcOrigin = AccessTools.Method(typeof(Page_ConfigureStartingPawns), "DoWindowContents");
             var dwcPrefix = AccessTools.Method(typeof(FasterRandomPlus), nameof(DoWindowContents_Prefix));
@@ -129,6 +140,8 @@ namespace FasterRandomPlus
             if (isRerolling) return false;
             isRerolling = true;
 
+            generatedRequest = null;
+            
             if (ModsConfig.BiotechActive && hasHAR)
             {
                 var req = StartingPawnUtility.GetGenerationRequest(pawnIndex);
@@ -234,6 +247,11 @@ namespace FasterRandomPlus
             SetFrpSelected(__instance, true);
         }
         
+        static bool KillPrefix(Pawn __instance)
+        {
+            return !OptimizedRandomSettings.BlockKill(__instance);
+        }
+
         static bool SkipGeneratePawnRelations(Pawn pawn, ref PawnGenerationRequest request)
         {
             return !isRerolling;
@@ -243,6 +261,7 @@ namespace FasterRandomPlus
         {
             if (restoreUIRequest)
             {
+                generatedRequest = request;
                 request = savedRequest;
             }
 
@@ -270,6 +289,11 @@ namespace FasterRandomPlus
                     .Where(x => RaceRestrictionSettings.CanUseXenotype(x, kindDef.race))
                     .ToList();
                 xenotypeDef = choices.RandomElement();
+                if (savedRequest.AllowedDevelopmentalStages != DevelopmentalStage.None && CachedData.canBeChild(kindDef))
+                {
+                    devStage = savedRequest.AllowedDevelopmentalStages;
+                    allowDowned = savedRequest.AllowDowned;
+                }
                 return false;
             }
 
@@ -331,7 +355,13 @@ namespace FasterRandomPlus
                 randomizeCallback = VanillaOnce;
             }
         }
-
+        
+        static Exception DrawPortraitArea_Finalizer(Exception __exception)
+        {
+            if (isRerolling) RerollJob.TickStep();
+            return __exception;
+        }
+        
         static void DrawPortraitArea_Postfix(
             Rect rect,
             int pawnIndex,
@@ -340,8 +370,6 @@ namespace FasterRandomPlus
         )
         {
             if (!isRerolling) return;
-            
-            RerollJob.TickStep();
             
             Rect rectArea = rect;
             rectArea.xMin -= 20f;
@@ -381,7 +409,7 @@ namespace FasterRandomPlus
             var e = Event.current;
             if (e == null) return;
 
-            if (!rect.Contains(e.mousePosition)) return;
+            if (e.type != EventType.KeyDown && !rect.Contains(e.mousePosition)) return;
 
             switch (e.type)
             {
@@ -437,6 +465,47 @@ namespace FasterRandomPlus
                     RandomSettings.PawnFilter.RerollLimit = int.Parse(val);
                 }));
             }
+
+            Find.WindowStack.Add(new FloatMenu(options));
+
+            return false;
+        }
+        
+        static bool drawHealthCondition_Prefix(Rect rect)
+        {
+            var filter = RandomSettings.PawnFilter;
+            var values = PawnFilter.HealthOptionValues;
+            int current = (int)filter.FilterHealthCondition;
+
+            string forcedLabel = LanguageDatabase.activeLanguage.folderName.StartsWith("Korean")
+                ? "종족 고정 상태만 허용"
+                : "Racial Conditions Only";
+            
+            string forcedTip = LanguageDatabase.activeLanguage.folderName.StartsWith("Korean")
+                ? "[FasterRandomPlus] 종족이나 백스토리 때문에 반드시 생기는 건강 상태만 허용합니다. 그 외의 건강 상태가 있으면 다시 뽑습니다."
+                : "[FasterRandomPlus] Allows only health conditions that are always given by the race or backstory. Pawns with any other condition are rerolled.";
+
+            string currentLabel = current >= 0 && current < values.Length
+                ? values[current].Translate().CapitalizeFirst().ToString()
+                : forcedLabel;
+
+            if (!Widgets.ButtonText(rect, currentLabel))
+                return false;
+
+            var options = new List<FloatMenuOption>();
+
+            for (int i = 0; i < values.Length; i++)
+            {
+                var option = (PawnFilter.HealthOptions)i;
+                options.Add(new FloatMenuOption(values[i].Translate().CapitalizeFirst().ToString(),
+                    () => filter.FilterHealthCondition = option));
+            }
+
+            options.Add(new FloatMenuOption(forcedLabel,
+                () => filter.FilterHealthCondition = OptimizedRandomSettings.ForcedHealthOnly)
+            {
+                tooltip = forcedTip
+            });
 
             Find.WindowStack.Add(new FloatMenu(options));
 

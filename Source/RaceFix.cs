@@ -3,7 +3,7 @@ using Verse;
 
 namespace FasterRandomPlus.Source
 {
-    //이거 진짜 하기 싫었는데 방법이 안보인다
+    //방법찾음. 보류.
     public static class RaceFix
     {
         public static void Apply(Pawn pawn)

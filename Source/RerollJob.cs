@@ -38,8 +38,18 @@ namespace FasterRandomPlus.Source
             if (_totalSw == null) _totalSw = new Stopwatch();
             _totalSw.Restart();
 
-            OptimizedRandomSettings.BeginReroll(PawnIndex, Limit);
-            State = RerollState.Running;
+            try
+            {
+                OptimizedRandomSettings.BeginReroll(PawnIndex, Limit);
+                State = RerollState.Running;
+            }
+            catch (System.Exception ex)
+            {
+                State = RerollState.Error;
+                OptimizedRandomSettings.ClearCache();
+                FasterRandomPlus.isRerolling = false;
+                Log.Error("[FasterRandomPlus] BeginReroll failed: " + ex);
+            }
         }
 
         public static void Cancel()
@@ -109,7 +119,9 @@ namespace FasterRandomPlus.Source
             int steps = 0;
             while (steps < StepBudgetPerFrame && _frameSw.Elapsed.TotalMilliseconds < TimeBudgetMs)
             {
+                OptimizedRandomSettings.stepping = true;
                 var finished = OptimizedRandomSettings.StepOnce();
+                OptimizedRandomSettings.stepping = false;
                 steps++;
                 
                 RandomSettings.randomRerollCounter = OptimizedRandomSettings.randomRerollCounter;

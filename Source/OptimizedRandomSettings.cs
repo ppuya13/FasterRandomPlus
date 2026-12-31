@@ -76,6 +76,17 @@ namespace FasterRandomPlus.Source
         private static ScenPart_ForcedTrait[] traitPart;
         private static ScenPart_ForcedHediff[] hediffPart;
         
+        private static int traitBlockCount;
+        private static bool skipTraitBlockCheck;
+        private static BackstoryDef tempChildBs;
+        internal static bool stepping;
+        private static bool killed;
+        
+        // 건강 필터에 항목 추가. 원본 RandomPlus의 값과 겹치지 않게 100을 씀
+        internal const PawnFilter.HealthOptions ForcedHealthOnly = (PawnFilter.HealthOptions)100;
+        private static PawnKindDef forcedHealthKind;
+        private static readonly HashSet<HediffDef> forcedHealth = new HashSet<HediffDef>();
+        
         #region Debug
         
         static int bioFailCount = 0; //bioFail시 상승, 백스토리 변경 시 초기화
@@ -191,7 +202,7 @@ namespace FasterRandomPlus.Source
             {
                 var trait = tc?.trait;
                 var td = trait?.def;
-                if (td == null) continue;
+                if (td == null || tc.traitFilter != TraitContainer.TraitFilterType.Required) continue;
 
                 requiredWorkTags |= td.requiredWorkTags;
             }
@@ -219,6 +230,9 @@ namespace FasterRandomPlus.Source
 
             // randomRerollCounter++;
             req = StartingPawnUtility.GetGenerationRequest(StartingPawnUtility.PawnIndex(pawn));
+            if (FasterRandomPlus.generatedRequest is PawnGenerationRequest actual
+                && req.KindDef != pawn.kindDef && actual.KindDef == pawn.kindDef)
+                req = actual;
             req.ValidateAndFix();
             
             // //mutant 관련
@@ -244,7 +258,7 @@ namespace FasterRandomPlus.Source
                                   ? Faction.OfAncients
                                   : tmp);
             xen = ModsConfig.BiotechActive
-                ? PawnGenerator.GetXenotypeForGeneratedPawn(req)
+                ? pawn.genes?.Xenotype ?? PawnGenerator.GetXenotypeForGeneratedPawn(req)
                 : null;
 
             // Find.Scenario.Notify_NewPawnGenerating(pawn, req.Context);
@@ -257,6 +271,9 @@ namespace FasterRandomPlus.Source
             agePart = Find.Scenario.AllParts.OfType<ScenPart_PawnFilter_Age>().FirstOrDefault();
             traitPart = Find.Scenario.AllParts.OfType<ScenPart_ForcedTrait>().ToArray();
             hediffPart = Find.Scenario.AllParts.OfType<ScenPart_ForcedHediff>().ToArray();
+            traitBlockCount = 0;
+            skipTraitBlockCheck = false;
+            tempChildBs = null;
             
             swFirst.Stop();
 
@@ -264,6 +281,14 @@ namespace FasterRandomPlus.Source
                 totalHealth = totalGene = totalGender = totalAbilities =
                     totalWork = totalPassion = totalStyle = totalFinalNotify =
                         totalRedress = totalRelations = totalRandomize = totalOverall = 0;
+        }
+        
+        internal static bool BlockKill(Pawn p)
+        {
+            if (!stepping || p != pawn) return false;
+
+            killed = true;
+            return true;
         }
 
         public static bool StepOnce()
@@ -288,6 +313,12 @@ namespace FasterRandomPlus.Source
                     noPositiveGainCount = 0;
                     cachedChildBs = pawn.story.GetBackstory(BackstorySlot.Childhood);
                     cachedAdultBs = pawn.story.GetBackstory(BackstorySlot.Adulthood);
+                    if (BlocksTraitFilter(cachedChildBs) || BlocksTraitFilter(cachedAdultBs))
+                    {
+                        if (++traitBlockCount >= 30) skipTraitBlockCheck = true;
+                    }
+                    else traitBlockCount = 0;
+                    
                     swCaching.Stop();
                     totalCaching += swCaching.Elapsed.TotalMilliseconds;
                     if (randomRerollCounter >= PawnFilter.RerollLimit)
@@ -297,6 +328,13 @@ namespace FasterRandomPlus.Source
                     }
                     return false;
                 }
+
+                if (tempChildBs != null && pawn.story.GetBackstory(BackstorySlot.Childhood) == tempChildBs)
+                {
+                    pawn.story.Childhood = cachedChildBs;
+                    pawn.story.Adulthood = cachedAdultBs;
+                }
+                tempChildBs = null;
 
                 if (!CheckBackstoryIsSatisfied(pawn.story.GetBackstory(BackstorySlot.Childhood),
                         pawn.story.GetBackstory(BackstorySlot.Adulthood), requiredWorkTags))
@@ -349,6 +387,27 @@ namespace FasterRandomPlus.Source
                             ? pawn.RaceProps.forceGender
                             : (Rand.Value >= 0.5f ? Gender.Female : Gender.Male)));
 
+                swGender.Stop();
+                totalGender += swGender.Elapsed.TotalMilliseconds;
+
+                #endregion
+
+                #region Age
+
+                swAge.Restart();
+                if (pawn.abilities == null) pawn.abilities = new Pawn_AbilityTracker(pawn);
+                pawn.abilities.abilities.Clear();
+                pawn.ageTracker = new Pawn_AgeTracker(pawn);
+                genAge?.Invoke(pawn, req);
+                if (agePart != null)
+                {
+                    for (int i = 0; i < 50 && !agePart.AllowPlayerStartingPawn(pawn, false, req); i++)
+                        genAge?.Invoke(pawn, req);
+
+                    if (!agePart.AllowPlayerStartingPawn(pawn, false, req))
+                        SetRandomAgeInRange(pawn, agePart.allowedAgeRange);
+                }
+
                 if (pawn.gender != oldGender)
                 {
                     if (!cachedName.TryGetValue((pawn.genes.Xenotype, pawn.gender), out var name))
@@ -363,23 +422,11 @@ namespace FasterRandomPlus.Source
                     }
                 }
 
-                swGender.Stop();
-                totalGender += swGender.Elapsed.TotalMilliseconds;
-
                 if (!CheckGenderIsSatisfied(pawn))
                 {
                     genderCount++;
                     return FinishOrContinueOnFailure();
                 }
-
-                #endregion
-
-                #region Age
-
-                swAge.Restart();
-                pawn.ageTracker = new Pawn_AgeTracker(pawn);
-                if (agePart != null) SetRandomAgeInRange(pawn, agePart.allowedAgeRange);
-                else genAge?.Invoke(pawn, req);
 
                 if (agePart != null && !agePart.AllowPlayerStartingPawn(pawn, false, req))
                 {
@@ -435,6 +482,18 @@ namespace FasterRandomPlus.Source
                     ageCount++;
                     return FinishOrContinueOnFailure();
                 }
+                
+                if (FasterRandomPlus.harInstalled && !BackstoriesFitPawn(pawn))
+                {
+                    SwapBackstoryWithShuffled(pawn, faction, req, xen);
+                    tempChildBs = pawn.story.GetBackstory(BackstorySlot.Childhood);
+
+                    if (!BackstoriesFitPawn(pawn)
+                        || !CheckBackstoryIsSatisfied(tempChildBs,
+                            pawn.story.GetBackstory(BackstorySlot.Adulthood), requiredWorkTags))
+                        return FinishOrContinueOnFailure();
+                }
+
 
                 #endregion
 
@@ -468,7 +527,7 @@ namespace FasterRandomPlus.Source
                 {
                     skillCount++;
                     skillRerollCount++;
-                    if (skillRerollCount > 100)
+                    if (skillRerollCount > 10)
                     {
                         // PawnBioAndNameGenerator.GiveAppropriateBioAndNameTo(pawn, faction.def, req, xen);
                         SwapBackstoryWithShuffled(pawn, faction, req, xen);
@@ -595,15 +654,20 @@ namespace FasterRandomPlus.Source
                     if (noPositiveGainForAny)
                         noPositiveGainCount++;
 
-                    if (noPositiveGainCount >= 50)
+                    if (noPositiveGainCount >= 5)
                     {
                         // PawnBioAndNameGenerator.GiveAppropriateBioAndNameTo(pawn, faction.def, req, xen);
                         SwapBackstoryWithShuffled(pawn, faction, req, xen);
 
                         skillRerollCount = 0;
                         noPositiveGainCount = 0;
-                        cachedChildBs = pawn.story.GetBackstory(BackstorySlot.Childhood);
-                        cachedAdultBs = pawn.story.GetBackstory(BackstorySlot.Adulthood);
+                        var newChildBs = pawn.story.GetBackstory(BackstorySlot.Childhood);
+                        var newAdultBs = pawn.story.GetBackstory(BackstorySlot.Adulthood);
+                        if (CheckBackstoryIsSatisfied(newChildBs, newAdultBs, requiredWorkTags))
+                        {
+                            cachedChildBs = newChildBs;
+                            cachedAdultBs = newAdultBs;
+                        }
 
                         // Log.Message("[FasterRandomPlus] 백스토리 스왑");
                     }
@@ -637,13 +701,17 @@ namespace FasterRandomPlus.Source
 
                 swHealth.Restart();
                 bool okHealth = false;
+                int abilityCount = pawn.abilities.abilities.Count;
                 for (int h = 0; h < 100 && !okHealth; h++)
                 {
+                    killed = false;
                     pawn.health.Reset();
+                    if (pawn.abilities.abilities.Count > abilityCount)
+                        pawn.abilities.abilities.RemoveRange(abilityCount, pawn.abilities.abilities.Count - abilityCount);
                     try
                     {
                         genHealth?.Invoke(pawn, req);
-                        okHealth = !pawn.Dead && !pawn.Destroyed && !pawn.Downed;
+                        okHealth = !killed && !pawn.Dead && !pawn.Destroyed && (req.AllowDowned || !pawn.Downed);
                     }
                     catch
                     {
@@ -657,7 +725,7 @@ namespace FasterRandomPlus.Source
                 totalHealth += swHealth.Elapsed.TotalMilliseconds;
 
                 //health
-                if (!okHealth || !CheckHealthIsSatisfied(pawn))
+                if (!okHealth || killed || !CheckHealthIsSatisfied(pawn))
                 {
                     healthCount++;
                     return FinishOrContinueOnFailure();
@@ -719,7 +787,7 @@ namespace FasterRandomPlus.Source
                 swGene.Stop();
                 totalGene += swGene.Elapsed.TotalMilliseconds;
 
-                if (!CheckPawnIsSatisfied(pawn))
+                if (killed || !CheckPawnIsSatisfied(pawn))
                 {
                     return FinishOrContinueOnFailure();
                 }
@@ -733,16 +801,6 @@ namespace FasterRandomPlus.Source
             {
                 Log.Warning(
                     $"[Faster RandomPlus] Error during reroll {randomRerollCounter}: {ex.Message}\n{ex.StackTrace}");
-                try
-                {
-                    Find.WorldPawns.RemoveAndDiscardPawnViaGC(pawn);
-                    SpouseRelationUtility.Notify_PawnRegenerated(pawn);
-                    // pawn = StartingPawnUtility.RandomizeInPlace(pawn);
-                }
-                catch
-                {
-                    // break;
-                }
             }
 
             // randomRerollCounter++;
@@ -756,6 +814,7 @@ namespace FasterRandomPlus.Source
         
         public static void EndReroll()
         {
+            
             if (endedByLimit)
             {
                 swVanilla.Restart();
@@ -793,7 +852,9 @@ namespace FasterRandomPlus.Source
                 finalCount++;
 
                 swFinalNotify.Restart();
-                Find.Scenario.Notify_NewPawnGenerating(pawn, req.Context);
+                foreach (var part in Find.Scenario.AllParts)
+                    if (!(part is ScenPart_ForcedHediff))
+                        part.Notify_NewPawnGenerating(pawn, req.Context);
                 swFinalNotify.Stop();
                 totalFinalNotify += swFinalNotify.Elapsed.TotalMilliseconds;
 
@@ -831,13 +892,18 @@ namespace FasterRandomPlus.Source
                                               : BodyTypeDefOf.Male);
                 }
 
+                FixHeadGender(pawn);
                 GeneratePawnStyle(pawn);
                 swStyle.Stop();
                 totalStyle += swStyle.Elapsed.TotalMilliseconds;
 
                 swRedress.Restart();
                 InvalidateApparelRequirements(pawn);
+                var oldHediffs = new HashSet<Hediff>(pawn.health.hediffSet.hediffs);
                 PawnGenerator.RedressPawn(pawn, req);
+                foreach (var h in pawn.health.hediffSet.hediffs
+                             .Where(h => h.def == HediffDefOf.Scarification && !oldHediffs.Contains(h)).ToList())
+                    pawn.health.RemoveHediff(h);
                 swRedress.Stop();
                 totalRedress += swRedress.Elapsed.TotalMilliseconds;
 
@@ -852,7 +918,9 @@ namespace FasterRandomPlus.Source
                 StartingPawnUtility.GeneratePossessions(pawn);
 
                 swFinalNotify.Restart();
-                Find.Scenario.Notify_PawnGenerated(pawn, req.Context, true);
+                foreach (var part in Find.Scenario.AllParts)
+                    if (!(part is ScenPart_ForcedTrait))
+                        part.Notify_PawnGenerated(pawn, req.Context, true);
                 swFinalNotify.Stop();
                 totalFinalNotify += swFinalNotify.Elapsed.TotalMilliseconds;
             }
@@ -915,25 +983,24 @@ namespace FasterRandomPlus.Source
 
         static WorkTags RequiredTagsFromSkill(SkillDef skill)
         {
-            WorkTags tags = WorkTags.None;
+            WorkTags common = WorkTags.None;
+            bool found = false;
 
             foreach (var w in DefDatabase<WorkTypeDef>.AllDefsListForReading)
             {
-                var rel = w.relevantSkills;
-                if (rel != null && rel.Contains(skill))
-                    tags |= w.workTags;
+                if (w.relevantSkills == null || !w.relevantSkills.Contains(skill)) continue;
+                common = found ? common & w.workTags : w.workTags;
+                found = true;
             }
 
-            if (skill == SkillDefOf.Shooting || skill == SkillDefOf.Melee)
-                tags |= WorkTags.Violent;
-
-            return tags;
+            if (skill.neverDisabledBasedOnWorkTypes) common = WorkTags.None;
+            return common | skill.disablingWorkTags;
         }
 
         private static void SetRandomAgeInRange(Pawn pawn, IntRange ageRangeYears)
         {
-            long minTicks = ageRangeYears.min * GenDate.TicksPerYear;
-            long maxTicks = ageRangeYears.max * GenDate.TicksPerYear;
+            long minTicks = (long)ageRangeYears.min * GenDate.TicksPerYear;
+            long maxTicks = (long)ageRangeYears.max * GenDate.TicksPerYear;
 
             long randomTicks = (long)Rand.Range(minTicks, maxTicks);
 
@@ -947,13 +1014,17 @@ namespace FasterRandomPlus.Source
                 (childBs?.workDisables ?? WorkTags.None) |
                 (adultBs?.workDisables ?? WorkTags.None);
 
-            if (FasterRandomPlus.hasHAR)
+            if (FasterRandomPlus.harInstalled)
             {
                 disabled |= GetHARForcedTraitDisabledWorkTags(childBs);
                 disabled |= GetHARForcedTraitDisabledWorkTags(adultBs);
             }
 
             if ((req & disabled) != WorkTags.None)
+                return false;
+            
+            if (!skipTraitBlockCheck && !Page_RandomEditor.MOD_WELL_MET
+                                     && (BlocksTraitFilter(childBs) || BlocksTraitFilter(adultBs)))
                 return false;
 
             switch (PawnFilter.FilterIncapable)
@@ -966,6 +1037,96 @@ namespace FasterRandomPlus.Source
                 default:
                     return true;
             }
+        }
+        
+        // 백스토리가 특성 필터를 통과할 수 없으면 true
+        private static bool BlocksTraitFilter(BackstoryDef bs)
+        {
+            if (bs == null) return false;
+
+            var kind = pawn.kindDef;
+            if (!kind.fixedChildBackstories.NullOrEmpty() || !kind.fixedAdultBackstories.NullOrEmpty())
+                return false;
+
+            bool grantedElsewhere = (traitPart != null && traitPart.Length > 0)
+                                    || !kind.forcedTraits.NullOrEmpty();
+
+            foreach (var tc in pawnFilter.Traits)
+            {
+                var trait = tc?.trait;
+                if (trait?.def == null) continue;
+
+                if (tc.traitFilter == TraitContainer.TraitFilterType.Required
+                    && !grantedElsewhere && bs.DisallowsTrait(trait.def, trait.Degree))
+                    return true;
+                
+                if (tc.traitFilter == TraitContainer.TraitFilterType.Required
+                    && !grantedElsewhere && bs.forcedTraits != null)
+                    foreach (var forced in bs.forcedTraits)
+                        if (forced.def != null && (forced.def == trait.def
+                                ? forced.degree != trait.Degree
+                                : trait.def.ConflictsWith(forced.def)))
+                            return true;
+                
+                if (tc.traitFilter == TraitContainer.TraitFilterType.Excluded
+                    && FasterRandomPlus.harInstalled && HarAlwaysForcesTrait(bs, trait))
+                    return true;
+
+                if (tc.traitFilter == TraitContainer.TraitFilterType.Excluded && bs.forcedTraits != null)
+                    foreach (var forced in bs.forcedTraits)
+                        if (forced.def == trait.def && forced.degree == trait.Degree)
+                            return true;
+            }
+
+            return false;
+        }
+
+        // HAR 백스토리가 항상 주는 특성이면 true
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool HarAlwaysForcesTrait(BackstoryDef bs, Trait trait)
+        {
+            if (!(bs is AlienBackstoryDef alien) || alien.forcedTraitsChance == null) return false;
+
+            foreach (var e in alien.forcedTraitsChance)
+            {
+                if (e.chance < 100f || e.commonalityMale >= 0f || e.commonalityFemale >= 0f) continue;
+
+                if (e.entry?.def == trait.def && e.entry.degree == trait.Degree) return true;
+
+                if (e.options == null || e.options.Count > e.count) continue;
+
+                foreach (var o in e.options)
+                    if (o.chance >= 100f && o.commonalityMale < 0f && o.commonalityFemale < 0f
+                        && o.entry?.def == trait.def && o.entry.degree == trait.Degree)
+                        return true;
+            }
+
+            return false;
+        }
+        
+        // HAR 백스토리의 나이 제한과 성별 전용 조건에 맞으면 true
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool BackstoriesFitPawn(Pawn pawn)
+        {
+            if (!pawn.kindDef.fixedChildBackstories.NullOrEmpty() || !pawn.kindDef.fixedAdultBackstories.NullOrEmpty())
+                return true;
+
+            int bioAge = pawn.ageTracker.AgeBiologicalYears;
+            int chronoAge = pawn.ageTracker.AgeChronologicalYears;
+
+            for (int i = 0; i < 2; i++)
+            {
+                var bs = (i == 0 ? pawn.story.Childhood : pawn.story.Adulthood) as AlienBackstoryDef;
+                if (bs == null) continue;
+
+                if ((pawn.gender == Gender.Female ? bs.femaleCommonality : bs.maleCommonality) <= 0f) return false;
+                if (bs.bioAgeRange != default(IntRange)
+                    && (bioAge <= bs.bioAgeRange.min || bioAge >= bs.bioAgeRange.max)) return false;
+                if (bs.chronoAgeRange != default(IntRange)
+                    && (chronoAge <= bs.chronoAgeRange.min || chronoAge >= bs.chronoAgeRange.max)) return false;
+            }
+
+            return true;
         }
         
         private static WorkTags GetHARForcedTraitDisabledWorkTags(BackstoryDef backstory)
@@ -1001,7 +1162,7 @@ namespace FasterRandomPlus.Source
         
         private static bool FinishOrContinueOnFailure()
         {
-            skillRerollCount = 0;
+            // skillRerollCount = 0;
 
             if (randomRerollCounter >= PawnFilter.RerollLimit)
             {
@@ -1024,6 +1185,7 @@ namespace FasterRandomPlus.Source
         private static bool CheckGenderIsSatisfied(Pawn pawn)
         {
             return pawnFilter.Gender == Gender.None
+                   || pawn.gender == Gender.None
                    || pawn.gender == pawnFilter.Gender;
         }
 
@@ -1043,7 +1205,6 @@ namespace FasterRandomPlus.Source
             }
 
             int passionCount = recs.Count(r => GetEffectivePassion(pawn, r) > Passion.None);
-            int sum = recs.Sum(r => r.Level);
 
             var pr = pawnFilter.passionRange;
             if (pr.min > PawnFilter.PassionMinDefault || pr.max < PawnFilter.PassionMaxDefault)
@@ -1054,20 +1215,18 @@ namespace FasterRandomPlus.Source
             var sr = pawnFilter.skillRange;
             if (sr.min != PawnFilter.SkillMinDefault || sr.max != PawnFilter.SkillMaxDefault)
             {
-                int total;
-                if (pawnFilter.countOnlyHighestAttack)
+                int total = 0;
+                for (int i = 0; i < recs.Count; i++)
                 {
-                    var top = recs.OrderByDescending(r => r.Level).Take(2).ToList();
-                    total = Math.Max(top[0].Level, top[1].Level);
-                }
-                else if (pawnFilter.countOnlyPassion)
-                {
-                    total = recs.Where(r => GetEffectivePassion(pawn, r) > Passion.None)
-                        .Sum(r => r.Level);
-                }
-                else
-                {
-                    total = sum;
+                    if (pawnFilter.countOnlyHighestAttack && i == 0)
+                    {
+                        total += Math.Max(recs[0].Level, recs[1].Level);
+                        i = 1;
+                    }
+                    else if (!pawnFilter.countOnlyPassion || GetEffectivePassion(pawn, recs[i]) > Passion.None)
+                    {
+                        total += recs[i].Level;
+                    }
                 }
 
                 if (total < sr.min || total > sr.max) return false;
@@ -1096,7 +1255,7 @@ namespace FasterRandomPlus.Source
                 if (tc.traitFilter == TraitContainer.TraitFilterType.Excluded && has) return false;
             }
 
-            if (pawnFilter.RequiredTraitsInPool > 0)
+            if (pawnFilter.RequiredTraitsInPool > 0 && pawnFilter.RequiredTraitsInPool <= pawnFilter.Traits.Count())
             {
                 int count = 0;
                 foreach (var tc in pawnFilter.Traits)
@@ -1109,6 +1268,53 @@ namespace FasterRandomPlus.Source
             }
 
             return true;
+        }
+        
+        private static bool IsHiddenHealth(Hediff hd)
+        {
+            return !hd.Visible;
+        }
+
+        // 종족이나 백스토리가 무조건 주는 상태면 true
+        private static bool IsForcedHealth(Hediff hd)
+        {
+            var kind = hd.pawn?.kindDef;
+            if (kind == null) return false;
+
+            if (forcedHealthKind != kind)
+            {
+                forcedHealth.Clear();
+
+                if (kind.startingHediffs != null)
+                    foreach (var sh in kind.startingHediffs)
+                        if ((sh.chance ?? 1f) >= 1f)
+                            forcedHealth.Add(sh.def);
+
+                if (kind.techHediffsRequired != null)
+                    foreach (var part in kind.techHediffsRequired)
+                    {
+                        var implant = part.GetCompProperties<CompProperties_UseEffectInstallImplant>();
+                        if (implant?.hediffDef != null) forcedHealth.Add(implant.hediffDef);
+
+                        foreach (var recipe in DefDatabase<RecipeDef>.AllDefsListForReading)
+                            if (recipe.addsHediff != null && recipe.IsIngredient(part))
+                                forcedHealth.Add(recipe.addsHediff);
+                    }
+
+                forcedHealthKind = kind;
+            }
+
+            return forcedHealth.Contains(hd.def)
+                   || (FasterRandomPlus.harInstalled && IsHarBackstoryHealth(hd));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool IsHarBackstoryHealth(Hediff hd)
+        {
+            var story = hd.pawn.story;
+            return story != null
+                   && ((story.Childhood is AlienBackstoryDef child && child.forcedHediffs?.Contains(hd.def) == true)
+                       || (story.Adulthood is AlienBackstoryDef adult && adult.forcedHediffs?.Contains(hd.def) == true));
         }
 
         private static bool IsGeneAffectedHealth(Hediff hd)
@@ -1126,7 +1332,8 @@ namespace FasterRandomPlus.Source
                     foreach (var hd in pawn.health.hediffSet.hediffs)
                         if (hd.def.defName != "CryptosleepSickness"
                             && hd.def.defName != "Malnutrition"
-                            && !IsGeneAffectedHealth(hd))
+                            && !IsGeneAffectedHealth(hd) 
+                            && !IsHiddenHealth(hd))
                             return false;
                     break;
                 case PawnFilter.HealthOptions.NoPain:
@@ -1139,15 +1346,15 @@ namespace FasterRandomPlus.Source
                         if (hd is Hediff_Addiction && !IsGeneAffectedHealth(hd))
                             return false;
                     break;
+                case ForcedHealthOnly:
+                    foreach (var hd in pawn.health.hediffSet.hediffs)
+                        if (!IsGeneAffectedHealth(hd) && !IsHiddenHealth(hd) && !IsForcedHealth(hd))
+                            return false;
+                    break;
                 case PawnFilter.HealthOptions.AllowNone:
-                    if (ModsConfig.BiotechActive)
-                    {
-                        foreach (var hd in pawn.health.hediffSet.hediffs)
-                            if (!IsGeneAffectedHealth(hd))
-                                return false;
-                    }
-                    else if (pawn.health.hediffSet.hediffs.Count > 0)
-                        return false;
+                    foreach (var hd in pawn.health.hediffSet.hediffs)
+                        if (!IsGeneAffectedHealth(hd) && !IsHiddenHealth(hd))
+                            return false;
 
                     break;
             }
@@ -1186,8 +1393,6 @@ namespace FasterRandomPlus.Source
 
             if (pawn.abilities == null)
                 pawn.abilities = new Pawn_AbilityTracker(pawn);
-            
-            pawn.abilities.abilities.Clear();
 
             if (req.KindDef?.abilities != null)
             {
@@ -1198,7 +1403,7 @@ namespace FasterRandomPlus.Source
                 }
             }
 
-            if (FasterRandomPlus.hasHAR)
+            if (FasterRandomPlus.harInstalled)
                 RegrantHarRaceAbilities(pawn);
             
             foreach (var hediff in pawn.health.hediffSet.hediffs)
@@ -1225,7 +1430,7 @@ namespace FasterRandomPlus.Source
                 }
             }
 
-            RaceFix.Apply(pawn);
+            // RaceFix.Apply(pawn);
 
             pawn.abilities.Notify_TemporaryAbilitiesChanged();
         }
@@ -1248,6 +1453,27 @@ namespace FasterRandomPlus.Source
                 }
             }
         }
+        
+        private static void FixHeadGender(Pawn pawn)
+        {
+            var head = pawn.story.headType;
+            if (head == null || (head.gender != Gender.None && head.gender != pawn.gender))
+                PickRandomHead(pawn);
+        }
+
+        private static void PickRandomHead(Pawn pawn)
+        {
+            var old = pawn.story.headType;
+            IEnumerable<HeadTypeDef> heads = DefDatabase<HeadTypeDef>.AllDefsListForReading;
+            if (FasterRandomPlus.harInstalled) heads = FilterHarHeads(heads, pawn);
+
+            if (!pawn.story.TryGetRandomHeadFromSet(heads.Where(x => x.randomChosen)))
+                pawn.story.headType = old;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static IEnumerable<HeadTypeDef> FilterHarHeads(IEnumerable<HeadTypeDef> heads, Pawn pawn)
+            => HarmonyPatches.HeadTypeFilter(heads, pawn);
 
         private static void GeneratePawnStyle(Pawn pawn)
         {
@@ -1319,7 +1545,7 @@ namespace FasterRandomPlus.Source
         {
             float minAdult = (float)MinAgeForAdulthood.GetValue(null);
 
-            if (FasterRandomPlus.hasHAR && MiGetMinAgeForAdulthood != null)
+            if (FasterRandomPlus.harInstalled && MiGetMinAgeForAdulthood != null)
                 minAdult = (float)MiGetMinAgeForAdulthood.Invoke(null, new object[] { pawn, minAdult });
 
             return pawn.ageTracker.AgeBiologicalYearsFloat >= minAdult;
@@ -1329,27 +1555,27 @@ namespace FasterRandomPlus.Source
         static void SwapBackstoryWithShuffled(Pawn pawn, Faction faction, PawnGenerationRequest req, XenotypeDef xen)
         {
             var filters = BuildBackstoryFilters(pawn, faction?.def);
-            if (FasterRandomPlus.hasHAR) filters = ApplyHarIfAny(filters, pawn);
+            if (FasterRandomPlus.harInstalled) filters = ApplyHarIfAny(filters, pawn);
 
             bool isAdult = IsAdult(pawn);
-            
-            PawnBioAndNameGenerator.FillBackstorySlotShuffled(
-                pawn,
-                BackstorySlot.Childhood,
-                filters,
-                faction.def,
-                isAdult ? BackstorySlot.Adulthood : (BackstorySlot?)null
-            );
-            
-            if (isAdult)
-            {
+            var fixedChild = pawn.kindDef.fixedChildBackstories;
+            var fixedAdult = pawn.kindDef.fixedAdultBackstories;
+
+            if (!fixedChild.NullOrEmpty())
+                pawn.story.Childhood = fixedChild.RandomElement();
+            else
                 PawnBioAndNameGenerator.FillBackstorySlotShuffled(
-                    pawn,
-                    BackstorySlot.Adulthood,
-                    filters,
-                    faction.def
-                );
-            }
+                    pawn, BackstorySlot.Childhood, filters, faction.def,
+                    isAdult ? BackstorySlot.Adulthood : (BackstorySlot?)null);
+
+            if (!isAdult) return;
+
+            if (!fixedAdult.NullOrEmpty())
+                pawn.story.Adulthood = fixedAdult.RandomElement();
+            else
+                PawnBioAndNameGenerator.FillBackstorySlotShuffled(
+                    pawn, BackstorySlot.Adulthood, filters, faction.def);
+        
         }
         
         // 일부 모드 호환성 때문에 제거(PostRemove)
@@ -1376,9 +1602,12 @@ namespace FasterRandomPlus.Source
             if (!ModsConfig.BiotechActive || pawn == null) return;
 
             // RemoveAllGenesWithSideEffects(pawn);
-
             
             pawn.genes = new Pawn_GeneTracker(pawn);
+            
+            pawn.story.furDef = null;
+            pawn.story.skinColorOverride = pawn.kindDef.skinColorOverride;
+            PickRandomHead(pawn);
 
             genGenes?.Invoke(pawn, xenotype, req);
 
